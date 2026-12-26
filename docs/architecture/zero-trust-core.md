@@ -1,6 +1,10 @@
-# Zero Trust Core (draft)
+# Neko Security Foundation — Zero Trust Core (draft)
 
 Reference: NIST SP 800-207, https://doi.org/10.6028/NIST.SP.800-207, sections 2.1, 3 and 3.3.
+
+## Component identity and boundaries
+
+The repository and DUB package are named `neko-security-foundation`. The D module namespace remains `neko.security.*`, and the Foundation identifier tags retain their original values. This naming migration introduces no change to policy behavior, request binding, trust semantics or authorization decisions. Neko Security Foundation is a cross-cutting component intended for Neko Platform, Business Applications, Data Foundation and AI Foundation; it is not a replacement for UIM Foundation or application-specific access control. Zero Trust is the first capability; persistent policy state, audit, identity/device integrations and disconnected/federated operation are future work.
 
 ## Architecture and invariants
 
@@ -32,7 +36,7 @@ Reviewed the published tags [UIM Foundation v0.2.0](https://github.com/UIMSoluti
 - Foundation `uim.foundation.core.typedidentifier` / `StringId!Tag` is the candidate for domain-model identifiers. It is explicitly experimental at this tag; checked value extraction can throw, so it is not plugged directly into the current `@safe pure nothrow @nogc` evaluator. Reuse in model/adapters after contract tests and dependency pinning, rather than designing a duplicate generic identifier type.
 - Foundation `uim.foundation.core.validation.ValidationResult` is suitable for future policy import diagnostics; `Result!(T,E)` is a candidate for adapter errors. Authorization denial is not an infrastructure error, and the evaluation default remains deny.
 - Framework `uim.service.infrastructure.security.context.ITokenVerifier` is a candidate adapter contract, not an accepted source of trust by itself. At this reviewed tag, the context resolver supports unverified identification and header fallback; HS256 and RS256 verification only tests expiry when the claim is present and of the expected type; issuer validation is absent and RS256 audience validation is optional. Before reuse, require strict issuer/audience/expiry/subject/tenant checks, key rotation, explicit identity provenance, fail-closed behavior and negative integration tests. Never infer verified identity or posture from request headers or decoded unverified claims.
-- Framework transport integration and vibe.d belong in adapters, not the policy domain. Do not add a dependency from Foundation or Framework to Neko Security.
+- Framework transport integration and vibe.d belong in adapters, not the policy domain. Do not add a dependency from UIM Foundation or UIM Framework to Neko Security Foundation.
 
 ## Phase 0.1.2: typed security domain model
 

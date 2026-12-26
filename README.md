@@ -1,6 +1,10 @@
-# Neko Security
+# Neko Security Foundation
 
-Defensive Zero Trust reference components for the Neko ecosystem (D / DUB, UIM Foundation). Experimental and not a production security boundary.
+Cross-cutting security foundation for the Neko ecosystem (D / DUB, UIM Foundation). The first implemented capability is a defensive Zero Trust reference core. Experimental and not a production security boundary.
+
+Repository and DUB package: `neko-security-foundation`. Existing D modules retain the `neko.security.*` namespace to avoid unnecessary import changes. UIM Foundation provides general programming primitives; Neko Security Foundation owns security-specific policy, evidence and enforcement contracts. Neko Platform provides deployment and integration, while applications retain responsibility for business authorization and domain invariants.
+
+Planned extensions (not implemented): durable security state, audit, verified identity/device adapters, gateway integration, security-domain and disconnected/federated operation.
 
 - Policy engine: scoped, versioned RBAC/ABAC and default deny.
 - Evidence collection: independent verifier ports and freshness checks; test-only providers.
