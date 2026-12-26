@@ -69,7 +69,8 @@ struct TrustEvidence {
 
 enum DecisionReason : ubyte {
     denied, granted, invalidContext, invalidEvidence, invalidPolicy,
-    policyMismatch, incompleteAuthorization, explicitDeny, noMatchingRule
+    policyMismatch, incompleteAuthorization, explicitDeny, noMatchingRule,
+    administrationUnavailable, replayRejected, capacityExceeded
 }
 
 /// Internal diagnostic outcome, not a reusable access token or session grant.

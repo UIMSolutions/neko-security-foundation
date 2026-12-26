@@ -55,7 +55,8 @@ bool validRequest(const ref AccessRequest request) @safe pure nothrow @nogc {
         validToken(request.deviceId) && validToken(request.requestId);
 }
 
-private bool sameRequest(const ref AccessRequest a, const ref AccessRequest b)
+/// Exact comparison for server-side grant and evidence correlation.
+bool sameRequest(const ref AccessRequest a, const ref AccessRequest b)
     @safe pure nothrow @nogc {
     return a.subjectId == b.subjectId && a.resourceId == b.resourceId &&
         a.action == b.action && a.securityDomain == b.securityDomain &&
