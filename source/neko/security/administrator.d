@@ -221,6 +221,17 @@ final class PolicyAdministrator {
     /// bound to the exact grant. This does not authenticate a fresh request.
     /// Fail closed if policy, time, identity scope or revocation is inconsistent.
     bool isActive(const ref SecurityContext context) @safe {
+        return checkGrant(context, false);
+    }
+
+    /// Atomically consume a grant for one protected operation. A matching
+    /// grant is invalidated before returning true. This is a linearization
+    /// point, not cancellation of work after the point has been reached.
+    bool consume(const ref SecurityContext context) @safe {
+        return checkGrant(context, true);
+    }
+
+    private bool checkGrant(const ref SecurityContext context, bool consumeGrant) @safe {
         AccessRequest request;
         if (!configured || !tryAccessRequest(context, request) ||
             request.securityDomain != securityDomain)
@@ -234,11 +245,14 @@ final class PolicyAdministrator {
                     return false;
                 if (auto entry = request.requestId in issued) {
                     const ref record = entry.grant;
-                    return !entry.revoked && record.revision == active.revision &&
+                    const valid = !entry.revoked && record.revision == active.revision &&
                         record.policyId == active.policyId && sameRequest(request, record.request) &&
                         record.subjectKind == context.subject.kind &&
                         record.resourceKind == context.resource.kind &&
                         now >= record.issuedAt && now < record.expiresAt;
+                    if (valid && consumeGrant)
+                        entry.revoked = true;
+                    return valid;
                 }
                 return false;
             }
@@ -331,6 +345,7 @@ final class PolicyAdministrator {
     other = ctx;
     other.subject.kind = SubjectKind.workload;
     assert(!admin.isActive(other));
+    assert(!admin.consume(other) && admin.isActive(ctx));
     assert(admin.revoke("req-1") && !admin.isActive(ctx));
     assert(!admin.revoke("unknown"));
     assert(admin.issue(ctx, proofs, grant).reason == DecisionReason.replayRejected);
