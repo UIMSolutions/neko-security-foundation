@@ -217,10 +217,10 @@ final class OperationEnforcementPoint {
     assert(pep.execute(context, proofs) == EnforcementStatus.denied);
     assert(handler.calls == 3);
 
-    // The final consumption clock is the sixth reading after the start of
-    // execute (four evidence readings, one issuance, one consumption).
+    // The final consumption clock is the seventh reading after the start of
+    // execute (four evidence readings, two issuance, one consumption).
     context.requestId = RequestId.fromValue("req-5");
-    clock.expireAtCall = clock.calls + 6;
+    clock.expireAtCall = clock.calls + 7;
     assert(pep.execute(context, proofs) == EnforcementStatus.denied);
     assert(handler.calls == 3 && !admin.isActive(context));
     clock.expireAtCall = 0;

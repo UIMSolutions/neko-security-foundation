@@ -1,148 +1,114 @@
 module neko.security.administrator;
 
 import neko.security.policy : AccessRequest, Decision, validToken, sameRequest, maxEvidenceAgeSeconds;
-import neko.security.domain : SecurityContext, SubjectKind, ResourceKind, PolicyDecision,
-    DecisionReason, tryAccessRequest;
-import neko.security.authorization : AuthorizationRule, PolicySnapshot, PolicyRequirement,
-    AuthorizationEvidence, validSnapshot, evaluateSnapshot;
+import neko.security.domain : SecurityContext, SubjectKind, ResourceKind, PolicyDecision, DecisionReason, tryAccessRequest;
+import neko.security.authorization : PolicySnapshot, PolicyRequirement, AuthorizationEvidence,
+    validSnapshot, evaluateSnapshot;
 import neko.security.evidence : EvidenceCollector, EvidenceStatus, ITrustedClock, PresentedProofs;
-
-/// Internal metadata only; not a credential, bearer token or network session.
-/// Never expose it as a grant that can be presented by an untrusted client.
-struct AccessGrant {
-    AccessRequest request;
-    SubjectKind subjectKind;
-    ResourceKind resourceKind;
-    string policyId;
-    ulong revision;
-    long issuedAt;
-    long expiresAt;
-}
+public import neko.security.state : AccessGrant, maxTrackedRequests;
+import neko.security.state : ISecurityStateStore, MemorySecurityStateStore, SecurityState,
+    StoredGrant, copySnapshot, acceptClock;
 
 enum PublicationStatus : ubyte {
     unavailable, published, invalidPolicy, wrongScope, invalidClock, nonIncreasingRevision
-}
-
-enum maxTrackedRequests = 4096;
-
-private struct StoredGrant {
-    AccessGrant grant;
-    bool revoked;
-}
-
-/// Deep-copy nested rule arrays so callers cannot change published policy
-/// content by mutating their input array. Strings are already immutable.
-private PolicySnapshot copySnapshot(const ref PolicySnapshot snapshot) @safe {
-    PolicySnapshot result = PolicySnapshot(snapshot.policyId, snapshot.revision,
-        snapshot.securityDomain, snapshot.validFrom, snapshot.validUntil, []);
-    foreach (ref rule; snapshot.rules)
-        result.rules ~= AuthorizationRule(rule.ruleId, rule.subjectId, rule.roleId,
-            rule.resourceId, rule.action, rule.effect, rule.conditions.dup);
-    return result;
 }
 
 private bool activeAt(const ref PolicySnapshot snapshot, long now) @safe pure nothrow @nogc {
     return now >= snapshot.validFrom && now < snapshot.validUntil;
 }
 
-/// Single-process reference Policy Administrator for one explicitly configured
-/// security domain and logical policy ID. Trusted composition must authenticate
-/// administrative callers and resolve contexts; do not expose this object over
-/// an unrestricted API. State transitions use a monitor, without invoking
-/// external providers or performing network I/O while holding that monitor.
-/// A durable transactional adapter is required before production deployment.
+/// Trusted composition chooses the store. Only its committed transactions
+/// may authorize issuance, consumption, publication or revocation.
 final class PolicyAdministrator {
     private string policyId, securityDomain;
     private EvidenceCollector collector;
     private ITrustedClock clock;
-    private size_t capacity;
-    private bool configured, enabled;
-    private PolicySnapshot active;
-    private StoredGrant[string] issued;
-    private long clockHighWater;
+    private ISecurityStateStore store;
+    private bool configured;
 
+    /// Compatibility/test constructor: explicitly NON-persistent.
     this(string policyId, string securityDomain, EvidenceCollector collector,
          ITrustedClock clock, size_t capacity = maxTrackedRequests) @safe {
+        this(policyId, securityDomain, collector, clock,
+            new MemorySecurityStateStore(policyId, securityDomain, capacity));
+    }
+
+    this(string policyId, string securityDomain, EvidenceCollector collector,
+         ITrustedClock clock, ISecurityStateStore store) @safe {
         this.policyId = policyId;
         this.securityDomain = securityDomain;
         this.collector = collector;
         this.clock = clock;
-        this.capacity = capacity;
+        this.store = store;
         configured = validToken(policyId) && validToken(securityDomain) &&
-            collector !is null && clock !is null && capacity > 0 && capacity <= maxTrackedRequests;
+            collector !is null && clock !is null && store !is null;
     }
 
     private bool readNow(out long now) @safe {
         return configured && clock.tryNow(now) && now > 0;
     }
 
-    // Only called within the monitor. Concurrent outdated readings may fail
-    // closed; backward readings cannot reactivate an expired stored grant.
-    private bool acceptClock(long now) @safe {
-        if (now <= 0 || now < clockHighWater)
-            return false;
-        clockHighWater = now;
-        return true;
+    private bool scopeMatches(const ref SecurityState state) @safe {
+        return state.policyId == policyId && state.securityDomain == securityDomain;
     }
 
-    /// Privileged configuration path (admin authentication/approval is a
-    /// separate adapter concern). No rollback, including after disable().
-    /// Caller must own or synchronize candidate arrays until copied.
     PublicationStatus publish(const ref PolicySnapshot candidate) @safe {
-        if (!configured)
-            return PublicationStatus.unavailable;
-        if (!validSnapshot(candidate))
-            return PublicationStatus.invalidPolicy;
+        if (!configured) return PublicationStatus.unavailable;
+        if (!validSnapshot(candidate)) return PublicationStatus.invalidPolicy;
         if (candidate.policyId != policyId || candidate.securityDomain != securityDomain)
             return PublicationStatus.wrongScope;
-
         try {
             auto snapshot = copySnapshot(candidate);
-            if (!validSnapshot(snapshot))
-                return PublicationStatus.invalidPolicy;
+            if (!validSnapshot(snapshot)) return PublicationStatus.invalidPolicy;
             if (snapshot.policyId != policyId || snapshot.securityDomain != securityDomain)
                 return PublicationStatus.wrongScope;
             long now;
-            if (!readNow(now))
-                return PublicationStatus.invalidClock;
-            synchronized (this) {
-                if (!acceptClock(now))
-                    return PublicationStatus.invalidClock;
-                if (!activeAt(snapshot, now))
-                    return PublicationStatus.invalidPolicy;
-                if (snapshot.revision <= active.revision)
-                    return PublicationStatus.nonIncreasingRevision;
-                active = snapshot;
-                enabled = true;
-                // Old grants are implicitly invalid by revision mismatch;
-                // their request IDs remain reserved for this instance.
-                return PublicationStatus.published;
-            }
+            if (!readNow(now)) return PublicationStatus.invalidClock;
+            auto status = PublicationStatus.unavailable;
+            if (!store.transact((ref SecurityState state) @safe {
+                if (!scopeMatches(state)) return;
+                if (!acceptClock(state, now)) { status = PublicationStatus.invalidClock; return; }
+                if (!activeAt(snapshot, now)) { status = PublicationStatus.invalidPolicy; return; }
+                if (snapshot.revision <= state.active.revision) {
+                    status = PublicationStatus.nonIncreasingRevision; return;
+                }
+                state.active = snapshot;
+                state.enabled = true;
+                status = PublicationStatus.published;
+            })) return PublicationStatus.unavailable;
+            return status;
         } catch (Exception) {
             return PublicationStatus.unavailable;
         }
     }
 
-    /// Emergency administrative disable. Preserve revision high-water and
-    /// request-ID tombstones. Only a strictly newer policy can re-enable.
-    void disable() @safe {
-        synchronized (this) enabled = false;
+    /// False means emergency disable was NOT confirmed committed. The
+    /// administrative caller must treat it as a failure and isolate/retry.
+    bool disable() @safe {
+        if (!configured) return false;
+        try {
+            bool accepted;
+            auto committed = store.transact((ref SecurityState state) @safe {
+                if (!scopeMatches(state)) return;
+                state.enabled = false;
+                accepted = true;
+            });
+            return committed && accepted;
+        } catch (Exception) { return false; }
     }
 
-    /// Read a snapshot under the monitor. Published arrays are privately owned,
-    /// never mutated after publication, and never returned to external callers.
     private bool readPolicy(out PolicySnapshot snapshot) @safe {
-        synchronized (this) {
-            if (!configured || !enabled)
-                return false;
-            snapshot = active;
-            return true;
-        }
+        PolicySnapshot result;
+        bool found;
+        if (!configured || !store.transact((ref SecurityState state) @safe {
+            if (!scopeMatches(state) || !state.enabled) return;
+            result = copySnapshot(state.active);
+            found = true;
+        }) || !found) return false;
+        snapshot = result;
+        return true;
     }
 
-    /// Authoritative issuance path: obtain fresh evidence, evaluate the current
-    /// policy, and atomically compare the active revision before reserving the
-    /// request ID and returning a grant. No fallback to legacy evaluators.
     PolicyDecision issue(const ref SecurityContext context, const ref PresentedProofs proofs,
                          out AccessGrant grant) @safe {
         grant = AccessGrant.init;
@@ -151,12 +117,10 @@ final class PolicyAdministrator {
         AccessRequest request;
         if (!tryAccessRequest(context, request) || request.securityDomain != securityDomain)
             return PolicyDecision(Decision.deny, DecisionReason.invalidContext);
-
         try {
             PolicySnapshot snapshot;
             if (!readPolicy(snapshot))
                 return PolicyDecision(Decision.deny, DecisionReason.administrationUnavailable);
-
             AuthorizationEvidence evidence;
             long evaluatedAt, now;
             if (collector.collect(context, proofs, evidence, evaluatedAt) != EvidenceStatus.collected ||
@@ -168,65 +132,65 @@ final class PolicyAdministrator {
             if (decision.effect != Decision.grant)
                 return decision;
 
-            // Limit the lease by provider expiry, policy expiry and freshness.
             long expiresAt = evidence.trust.expiresAt;
-            if (snapshot.validUntil < expiresAt)
-                expiresAt = snapshot.validUntil;
+            if (snapshot.validUntil < expiresAt) expiresAt = snapshot.validUntil;
             const observedAt = evidence.trust.observedAt;
             const freshnessEnd = observedAt > long.max - maxEvidenceAgeSeconds ?
                 long.max : observedAt + maxEvidenceAgeSeconds;
-            if (freshnessEnd < expiresAt)
-                expiresAt = freshnessEnd;
+            if (freshnessEnd < expiresAt) expiresAt = freshnessEnd;
             if (expiresAt <= now)
                 return PolicyDecision(Decision.deny, DecisionReason.invalidEvidence);
 
             auto record = AccessGrant(request, context.subject.kind, context.resource.kind,
                 snapshot.policyId, snapshot.revision, now, expiresAt);
-            synchronized (this) {
-                if (!acceptClock(now))
-                    return PolicyDecision(Decision.deny, DecisionReason.invalidEvidence);
-                // No TOCTOU grant from a policy replaced during collection.
-                if (!enabled || active.revision != snapshot.revision || !activeAt(active, now))
-                    return PolicyDecision(Decision.deny, DecisionReason.policyMismatch);
-                if (request.requestId in issued)
-                    return PolicyDecision(Decision.deny, DecisionReason.replayRejected);
-                // Never evict tombstones to silently permit ID reuse. An
-                // exhausted reference store denies new issuance.
-                if (issued.length >= capacity)
-                    return PolicyDecision(Decision.deny, DecisionReason.capacityExceeded);
-                issued[request.requestId] = StoredGrant(record, false);
-                grant = record;
-                return decision;
-            }
+            auto outcome = PolicyDecision(Decision.deny, DecisionReason.administrationUnavailable);
+            if (!store.transact((ref SecurityState state) @safe {
+                if (!scopeMatches(state)) return;
+                long finalNow;
+                if (!readNow(finalNow) || finalNow < now || !acceptClock(state, finalNow) ||
+                    finalNow >= expiresAt) {
+                    outcome = PolicyDecision(Decision.deny, DecisionReason.invalidEvidence); return;
+                }
+                if (!state.enabled || state.active.revision != snapshot.revision ||
+                    !activeAt(state.active, finalNow)) {
+                    outcome = PolicyDecision(Decision.deny, DecisionReason.policyMismatch); return;
+                }
+                if (request.requestId in state.issued) {
+                    outcome = PolicyDecision(Decision.deny, DecisionReason.replayRejected); return;
+                }
+                if (state.issued.length >= state.capacity) {
+                    outcome = PolicyDecision(Decision.deny, DecisionReason.capacityExceeded); return;
+                }
+                record.issuedAt = finalNow;
+                state.issued[request.requestId] = StoredGrant(record, false);
+                outcome = decision;
+            })) return PolicyDecision(Decision.deny, DecisionReason.administrationUnavailable);
+            if (outcome.effect == Decision.grant) grant = record;
+            return outcome;
         } catch (Exception) {
             return PolicyDecision(Decision.deny, DecisionReason.administrationUnavailable);
         }
     }
 
-    /// Privileged explicit revocation of a known request-bound grant.
-    /// No clock needed to revoke. Unknown IDs return false, not success.
     bool revoke(string requestId) @safe {
-        if (!validToken(requestId))
-            return false;
-        synchronized (this) {
-            if (auto entry = requestId in issued) {
-                entry.revoked = true;
-                return true;
-            }
-            return false;
-        }
+        if (!configured || !validToken(requestId)) return false;
+        try {
+            bool found;
+            auto committed = store.transact((ref SecurityState state) @safe {
+                if (!scopeMatches(state)) return;
+                if (auto entry = requestId in state.issued) {
+                    entry.revoked = true;
+                    found = true;
+                }
+            });
+            return committed && found;
+        } catch (Exception) { return false; }
     }
 
-    /// Check only a previously authenticated server-side connection/context
-    /// bound to the exact grant. This does not authenticate a fresh request.
-    /// Fail closed if policy, time, identity scope or revocation is inconsistent.
     bool isActive(const ref SecurityContext context) @safe {
         return checkGrant(context, false);
     }
 
-    /// Atomically consume a grant for one protected operation. A matching
-    /// grant is invalidated before returning true. This is a linearization
-    /// point, not cancellation of work after the point has been reached.
     bool consume(const ref SecurityContext context) @safe {
         return checkGrant(context, true);
     }
@@ -234,31 +198,26 @@ final class PolicyAdministrator {
     private bool checkGrant(const ref SecurityContext context, bool consumeGrant) @safe {
         AccessRequest request;
         if (!configured || !tryAccessRequest(context, request) ||
-            request.securityDomain != securityDomain)
-            return false;
+            request.securityDomain != securityDomain) return false;
         try {
-            long now;
-            if (!readNow(now))
-                return false;
-            synchronized (this) {
-                if (!acceptClock(now) || !enabled || !activeAt(active, now))
-                    return false;
-                if (auto entry = request.requestId in issued) {
+            const subjectKind = context.subject.kind;
+            const resourceKind = context.resource.kind;
+            bool valid;
+            auto committed = store.transact((ref SecurityState state) @safe {
+                long now;
+                if (!scopeMatches(state) || !readNow(now) || !acceptClock(state, now) || !state.enabled ||
+                    !activeAt(state.active, now)) return;
+                if (auto entry = request.requestId in state.issued) {
                     const ref record = entry.grant;
-                    const valid = !entry.revoked && record.revision == active.revision &&
-                        record.policyId == active.policyId && sameRequest(request, record.request) &&
-                        record.subjectKind == context.subject.kind &&
-                        record.resourceKind == context.resource.kind &&
+                    valid = !entry.revoked && record.revision == state.active.revision &&
+                        record.policyId == state.active.policyId && sameRequest(request, record.request) &&
+                        record.subjectKind == subjectKind && record.resourceKind == resourceKind &&
                         now >= record.issuedAt && now < record.expiresAt;
-                    if (valid && consumeGrant)
-                        entry.revoked = true;
-                    return valid;
+                    if (valid && consumeGrant) entry.revoked = true;
                 }
-                return false;
-            }
-        } catch (Exception) {
-            return false;
-        }
+            });
+            return committed && valid;
+        } catch (Exception) { return false; }
     }
 }
 
@@ -384,10 +343,70 @@ final class PolicyAdministrator {
     clock.current = 1100;
     assert(!admin.isActive(other)); // known clock rollback cannot revive it
     clock.current = 1300;
-    admin.disable();
+    assert(admin.disable());
     assert(!admin.isActive(other));
     assert(admin.publish(replacement) == PublicationStatus.nonIncreasingRevision);
     replacement.revision = 4;
     assert(admin.publish(replacement) == PublicationStatus.published);
     assert(!admin.isActive(other));
+    // Reopen the durable adapter through independent administrators.
+    import neko.security.sqlite_store : SQLiteSecurityStateStore;
+    import std.file : tempDir, mkdir, rmdirRecurse, remove;
+    import std.path : buildPath;
+    import std.uuid : randomUUID;
+    import std.conv : to;
+    auto dir = buildPath(tempDir(), "neko-admin-" ~ randomUUID().to!string);
+    mkdir(dir);
+    scope(exit) rmdirRecurse(dir);
+    auto path = buildPath(dir, "security.db");
+    assert(SQLiteSecurityStateStore.provision(path, "transport-policy", "domain-a", 3));
+    auto durable = new PolicyAdministrator("transport-policy", "domain-a", collector, clock,
+        new SQLiteSecurityStateStore(path));
+    clock.current = 1100;
+    assert(durable.publish(snapshot) == PublicationStatus.published);
+    ctx.requestId = RequestId.fromValue("durable-1");
+    assert(durable.issue(ctx, proofs, grant).effect == Decision.grant);
+    auto reopened = new PolicyAdministrator("transport-policy", "domain-a", collector, clock,
+        new SQLiteSecurityStateStore(path));
+    assert(reopened.publish(snapshot) == PublicationStatus.nonIncreasingRevision);
+    assert(reopened.consume(ctx) && !durable.consume(ctx));
+    assert(reopened.issue(ctx, proofs, grant).reason == DecisionReason.replayRejected);
+    ctx.requestId = RequestId.fromValue("durable-2");
+    assert(durable.issue(ctx, proofs, grant).effect == Decision.grant);
+    assert(reopened.revoke("durable-2") && !durable.isActive(ctx));
+    clock.current = 1300;
+    assert(!reopened.isActive(ctx));
+    clock.current = 1100;
+    assert(reopened.publish(replacement) == PublicationStatus.invalidClock);
+    clock.current = 1300;
+    assert(reopened.disable());
+    assert(durable.publish(snapshot) == PublicationStatus.nonIncreasingRevision);
+    assert(durable.issue(ctx, proofs, grant).effect == Decision.deny);
+    remove(path);
+    assert(!reopened.disable() && !reopened.consume(ctx));
+    assert(reopened.issue(ctx, proofs, grant).effect == Decision.deny);
+    assert(grant.revision == 0);
+
+    // A negative transaction result must never leak a callback decision.
+    class FailedCommit : ISecurityStateStore {
+        SecurityState initial;
+        this(PolicySnapshot active) @safe {
+            initial = SecurityState(active.policyId, active.securityDomain, 3,
+                true, copySnapshot(active), null, 1100);
+        }
+        size_t calls;
+        bool transact(scope void delegate(ref SecurityState) @safe change) @safe {
+            auto candidate = initial;
+            change(candidate);
+            // Permit the initial policy read; withhold commit confirmation on issuance.
+            return ++calls == 1;
+        }
+    }
+    clock.current = 1100;
+    auto failing = new PolicyAdministrator("transport-policy", "domain-a", collector, clock,
+        new FailedCommit(snapshot));
+    ctx.requestId = RequestId.fromValue("failed-commit");
+    assert(failing.issue(ctx, proofs, grant).reason == DecisionReason.administrationUnavailable);
+    assert(grant.revision == 0);
+
 }
