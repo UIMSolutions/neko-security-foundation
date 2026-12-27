@@ -105,7 +105,8 @@ final class SQLiteSecurityStateStore : ISecurityStateStore {
                           size_t capacity = maxTrackedRequests) @safe {
         try {
             if (!validPath(path) || exists(path)) return false;
-            auto data = encodeState(SecurityState(policyId, domain, capacity));
+            auto initial = SecurityState(policyId, domain, capacity);
+            auto data = encodeState(initial);
             auto db = connect(path, true);
             scope(exit) closeConnection(db);
             if (!execSql(db, "BEGIN IMMEDIATE")) return false;

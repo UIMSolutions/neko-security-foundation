@@ -224,7 +224,7 @@ final class PolicyAdministrator {
 @safe unittest {
     import neko.security.domain : Subject, SubjectId, Resource, ResourceId, Device, DeviceId,
         SecurityDomain, SecurityDomainId, ActionId, RequestId;
-    import neko.security.authorization : Attribute, AttributeSource, AttributeCondition;
+    import neko.security.authorization : Attribute, AttributeSource, AttributeCondition, AuthorizationRule;
     import neko.security.evidence : IIdentityEvidenceVerifier, IDeviceEvidenceVerifier,
         IAuthorizationEvidenceProvider, SourceObservation, AuthorizationObservation;
 
