@@ -28,7 +28,7 @@ string encodeState(const ref SecurityState state) @safe {
     }
     lines ~= to!string(state.issued.length);
     foreach (id, ref entry; state.issued) {
-        const ref g = entry.grant;
+        const g = entry.grant;
         lines ~= [id, g.request.subjectId, g.request.resourceId, g.request.action,
             g.request.securityDomain, g.request.deviceId, g.request.requestId,
             to!string(cast(ubyte) g.subjectKind), to!string(cast(ubyte) g.resourceKind),

@@ -47,7 +47,7 @@ bool validState(const ref SecurityState state) @safe {
         state.clockHighWater < state.active.validFrom)
         return false;
     foreach (id, ref entry; state.issued) {
-        const ref grant = entry.grant;
+        const grant = entry.grant;
         if (id != grant.request.requestId || !validRequest(grant.request) ||
             grant.request.securityDomain != state.securityDomain ||
             grant.policyId != state.policyId || grant.revision == 0 ||

@@ -1,6 +1,6 @@
 module neko.security.domain;
 
-import uim.foundation.core.typedidentifier : StringId;
+import uim.foundation.core.datatypes.identifiers.typed : StringId;
 import neko.security.policy : AccessRequest, Evidence, Rule, Decision, validRequest, evaluate;
 
 /// Domain-specific aliases of the shared Foundation identifier implementation.

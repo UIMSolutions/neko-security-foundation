@@ -10,6 +10,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install LDC and DUB
-        run: sudo apt-get update && sudo apt-get install -y ldc dub libsqlite3-dev
+        run: sudo apt-get update && sudo apt-get install -y ldc dub libsqlite3-dev libssl-dev openssl
       - name: Test
         run: dub test --compiler=ldc2
+      - name: Test live OpenSSL client authentication and revocation
+        working-directory: tests/peer
+        run: |
+          dub build --compiler=ldc2
+          python3 check.py
+  event-consumer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: neko-security-foundation
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UIMSolutions/neko-services
+          ref: 502b18096002ed6638bf08b0da14acf802f6ba86
+          path: neko-services
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@4c99aa991ce7d19dd3064de0a4f2f6b2f152e2d7
+        with:
+          compiler: ldc-1.40.1
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libssl-dev
+      - run: dub test --compiler=ldc2
+        working-directory: neko-security-foundation
+      - run: dub test --compiler=ldc2
+        working-directory: neko-services/events/edge/security

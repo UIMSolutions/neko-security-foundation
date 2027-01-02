@@ -46,6 +46,12 @@ interface IIdentityEvidenceVerifier {
                         out SourceObservation observation) @safe;
 }
 
+/// Optional final guard for connection-bound identities. No I/O or callbacks
+/// into the administrator are permitted inside the state transaction.
+interface ILiveIdentity {
+    bool stillBound(const ref AccessRequest request, long now) @safe;
+}
+
 /// Must verify device identity, proof integrity, device/subject binding and
 /// required compliant posture through authoritative sources.
 interface IDeviceEvidenceVerifier {
@@ -100,6 +106,11 @@ final class EvidenceCollector {
         this.identity = identity;
         this.device = device;
         this.authorization = authorization;
+    }
+
+    package bool stillBound(const ref AccessRequest request, long now) @safe {
+        auto guard = cast(ILiveIdentity)identity;
+        return guard is null || guard.stillBound(request, now);
     }
 
     /// Outputs are default/empty unless all sources succeeded. Clock time and

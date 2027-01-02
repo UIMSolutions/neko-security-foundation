@@ -208,11 +208,12 @@ final class PolicyAdministrator {
                 if (!scopeMatches(state) || !readNow(now) || !acceptClock(state, now) || !state.enabled ||
                     !activeAt(state.active, now)) return;
                 if (auto entry = request.requestId in state.issued) {
-                    const ref record = entry.grant;
+                    const record = entry.grant;
                     valid = !entry.revoked && record.revision == state.active.revision &&
                         record.policyId == state.active.policyId && sameRequest(request, record.request) &&
                         record.subjectKind == subjectKind && record.resourceKind == resourceKind &&
                         now >= record.issuedAt && now < record.expiresAt;
+                    if (valid && !collector.stillBound(request, now)) valid = false;
                     if (valid && consumeGrant) entry.revoked = true;
                 }
             });
